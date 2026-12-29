@@ -1,0 +1,396 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Quest 3S VR Blade Sandbox</title>
+<style>
+  body { margin:0; overflow:hidden; background:#0e0e12; font-family:system-ui,sans-serif; }
+  #overlay { position:absolute; top:16px; left:16px; right:16px; max-width:440px; color:#e4e4e7;
+    background:rgba(15,15,20,.85); padding:14px 18px; border-radius:10px; line-height:1.45; font-size:14px; pointer-events:none; }
+  h1 { margin:0 0 6px; font-size:16px; color:#f87171; }
+</style>
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<div id="overlay">
+  <h1>VR Blade &amp; Dummy Sandbox</h1>
+  <div><b>Left stick:</b> walk. <b>Right stick:</b> snap turn.</div>
+  <div><b>Grip:</b> grab or return a sword or dagger.</div>
+  <div><b>Trigger:</b> reset all dummies.</div>
+</div>
+<script type="module">
+import * as THREE from 'three';
+import { VRButton } from 'three/addons/webxr/VRButton.js';
+import { XRControllerModelFactory } from 'three/addons/webxr/XRControllerModelFactory.js';
+
+const V = (x = 0, y = 0, z = 0) => new THREE.Vector3(x, y, z);
+const std = (color, roughness = 0.8, metalness = 0) => new THREE.MeshStandardMaterial({ color, roughness, metalness });
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x121016);
+scene.fog = new THREE.FogExp2(0x121016, 0.045);
+const camera = new THREE.PerspectiveCamera(70, innerWidth / innerHeight, 0.05, 60);
+camera.position.set(0, 1.6, 0);
+const rig = new THREE.Group();
+rig.add(camera);
+scene.add(rig);
+
+const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+renderer.setSize(innerWidth, innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.xr.enabled = true;
+renderer.xr.setFoveation(1); // cheaper edges on the headset
+document.body.append(renderer.domElement, VRButton.createButton(renderer));
+
+function place(geo, mat, parent, x = 0, y = 0, z = 0) {
+  const m = new THREE.Mesh(geo, mat);
+  m.position.set(x, y, z);
+  m.castShadow = m.receiveShadow = true;
+  parent.add(m);
+  return m;
+}
+const cyl = (a, b, h, s = 12) => new THREE.CylinderGeometry(a, b, h, s);
+const ball = (r, s = 12) => new THREE.SphereGeometry(r, s, s);
+const box = (x, y, z) => new THREE.BoxGeometry(x, y, z);
+const capsule = (r, l) => new THREE.CapsuleGeometry(r, l, 6, 12);
+
+// Arena
+scene.add(new THREE.HemisphereLight(0x9ca3af, 0x27201c, 1.1));
+const sun = new THREE.DirectionalLight(0xfff1dc, 2);
+sun.position.set(5, 10, 4);
+sun.castShadow = true;
+sun.shadow.mapSize.set(1024, 1024);
+scene.add(sun);
+const torch = new THREE.PointLight(0xff6b35, 12, 12);
+torch.position.set(-3.5, 2.4, -3.5);
+scene.add(torch);
+
+place(cyl(12, 12, 0.2, 32), std(0x26232b, 0.85), scene, 0, -0.1).castShadow = false;
+const grid = new THREE.GridHelper(20, 20, 0x4b4453, 0x2f2b36);
+grid.position.y = 0.002;
+scene.add(grid);
+const stone = std(0x36323d, 0.9);
+for (let i = 0; i < 8; i++) {
+  const a = i / 8 * Math.PI * 2;
+  place(cyl(0.35, 0.4, 3.6), stone, scene, Math.cos(a) * 8.5, 1.8, Math.sin(a) * 8.5);
+}
+place(box(1.6, 0.85, 0.65), std(0x4a3222), scene, -1.1, 0.425, -1.1).rotation.y = 0.45;
+
+// Sound
+let audio = null;
+function ensureAudio() {
+  audio ||= new AudioContext();
+  if (audio.state === 'suspended') audio.resume();
+}
+function tone(type, from, to, vol, len) {
+  ensureAudio();
+  const t = audio.currentTime, o = audio.createOscillator(), g = audio.createGain();
+  o.type = type;
+  o.frequency.setValueAtTime(from, t);
+  o.frequency.exponentialRampToValueAtTime(to, t + len);
+  g.gain.setValueAtTime(vol, t);
+  g.gain.exponentialRampToValueAtTime(0.001, t + len);
+  o.connect(g).connect(audio.destination);
+  o.start(t);
+  o.stop(t + len);
+}
+function pulse(pad, strength, ms) {
+  pad?.hapticActuators?.[0]?.pulse(strength, ms);
+}
+
+// Weapons
+const weapons = [];
+const steel = std(0xd4d4d8, 0.22, 0.88), leather = std(0x3f2314, 0.9), gold = std(0xd97706, 0.3, 0.8);
+function createWeapon(isSword, x, z) {
+  const g = new THREE.Group();
+  const len = isSword ? 0.82 : 0.36, width = isSword ? 0.055 : 0.042;
+  place(cyl(0.018, 0.02, 0.18), leather, g).rotation.x = Math.PI / 2;
+  place(ball(0.026), gold, g, 0, 0, 0.1);
+  place(box(isSword ? 0.2 : 0.11, 0.024, 0.026), gold, g, 0, 0, -0.095);
+  place(box(width, 0.01, len), steel, g, 0, 0, -0.095 - len / 2);
+  const tipGeo = new THREE.ConeGeometry(width * 0.6, 0.09, 4).rotateX(-Math.PI / 2).scale(1, 0.22, 1);
+  place(tipGeo, steel, g, 0, 0, -0.14 - len);
+  const steps = isSword ? 8 : 4;
+  const samples = Array.from({ length: steps }, (_, i) => V(0, 0, -0.095 - len * (i + 1) / steps));
+  g.position.set(x, 0.9, z);
+  g.rotation.y = 0.45;
+  scene.add(g);
+  weapons.push({ mesh: g, home: g.position.clone(), samples, held: false, fresh: true, prevTip: V(), vel: V(), whoosh: 0 });
+}
+createWeapon(true, -1.35, -0.95);
+createWeapon(true, -1.1, -1.1);
+createWeapon(false, -0.85, -1.25);
+createWeapon(false, -0.68, -1.35);
+
+// Blood
+const bloodMat = std(0x990000, 0.25, 0.1);
+const dropGeo = ball(0.022, 6), decalGeo = new THREE.CircleGeometry(0.12, 10).rotateX(-Math.PI / 2);
+const drops = [], decals = [];
+function addDecal(p) {
+  const d = place(decalGeo, bloodMat, scene, p.x, 0.004 + Math.random() * 0.003, p.z);
+  d.castShadow = false;
+  d.scale.setScalar(0.5 + Math.random() * 1.3);
+  decals.push(d);
+  if (decals.length > 80) scene.remove(decals.shift());
+}
+function spawnBlood(origin, dir, count) {
+  for (let i = 0; i < count && drops.length < 150; i++) {
+    const m = new THREE.Mesh(dropGeo, bloodMat);
+    m.position.copy(origin);
+    m.scale.setScalar(0.6 + Math.random());
+    scene.add(m);
+    const speed = 1.2 + Math.random() * 2.5;
+    drops.push({ m, vel: V(dir.x * speed + Math.random() * 2.6 - 1.3, 1 + Math.random() * 2.4, dir.z * speed + Math.random() * 2.6 - 1.3) });
+  }
+}
+function updateBlood(dt) {
+  for (let i = drops.length - 1; i >= 0; i--) {
+    const p = drops[i];
+    p.vel.y -= 9.8 * dt;
+    p.m.position.addScaledVector(p.vel, dt);
+    if (p.m.position.y <= 0.01) {
+      addDecal(p.m.position);
+      scene.remove(p.m);
+      drops.splice(i, 1);
+    }
+  }
+}
+
+// Dummies
+const skin = std(0xb08968, 0.75), wood = std(0x5c4033, 0.85);
+class Dummy {
+  constructor(x, z) {
+    this.anchor = V(x, 0, z);
+    this.root = new THREE.Group();
+    scene.add(this.root);
+    place(cyl(0.32, 0.36, 0.14, 16), wood, this.root, 0, 0.07);
+    this.pivot = new THREE.Group();
+    this.pivot.position.y = 0.14;
+    this.root.add(this.pivot);
+    place(cyl(0.06, 0.07, 0.65), wood, this.pivot, 0, 0.32);
+    place(box(0.66, 0.12, 0.16), wood, this.pivot, 0, 1.22);
+    const part = (geo, x, y, radius, isHead = false) =>
+      ({ mesh: place(geo, skin, this.pivot, x, y), radius, isHead, pos: V() });
+    this.colliders = [
+      part(ball(0.16), 0, 1.48, 0.19, true),
+      part(capsule(0.22, 0.48), 0, 0.95, 0.27),
+      part(capsule(0.065, 0.42), -0.36, 0.96, 0.12),
+      part(capsule(0.065, 0.42), 0.36, 0.96, 0.12)
+    ];
+    this.tilt = new THREE.Vector2();
+    this.spin = new THREE.Vector2();
+    this.slide = V();
+    this.slideVel = V();
+    this.reset();
+  }
+  reset() {
+    this.tilt.set(0, 0); this.spin.set(0, 0);
+    this.slide.set(0, 0, 0); this.slideVel.set(0, 0, 0);
+    this.hp = 100; this.cooldown = 0; this.down = false;
+  }
+  // Returns true only when the hit counts, so effects fire once per hit
+  hit(point, dir, force, isBlade, isHead) {
+    if (this.cooldown > 0) return false;
+    this.cooldown = 0.25;
+    const k = force * (isHead ? 0.8 : 0.55);
+    this.spin.x += dir.z * k;
+    this.spin.y -= dir.x * k;
+    this.slideVel.x += dir.x * force * 0.25;
+    this.slideVel.z += dir.z * force * 0.25;
+    if (isBlade) {
+      this.hp -= (isHead ? 45 : 22) * THREE.MathUtils.clamp(force * 0.4, 0.6, 2);
+      spawnBlood(point, dir, Math.floor(10 + force * 4));
+      addDecal(point);
+      if (this.hp <= 0 && !this.down) {
+        this.down = true;
+        this.spin.x += dir.z * 5;
+        this.spin.y -= dir.x * 5;
+      }
+    }
+    return true;
+  }
+  update(dt) {
+    this.cooldown -= dt;
+    const t = this.tilt, s = this.spin;
+    let tx = 0, ty = 0;
+    if (this.down) {
+      if (Math.abs(t.x) >= Math.abs(t.y)) tx = Math.sign(t.x || 1) * 1.48;
+      else ty = Math.sign(t.y) * 1.48;
+    }
+    const stiff = this.down ? 18 : 70;
+    s.x += ((tx - t.x) * stiff - (this.down ? 5.5 : 11) * s.x) * dt;
+    s.y += ((ty - t.y) * stiff - (this.down ? 5.5 : 11) * s.y) * dt;
+    t.x = THREE.MathUtils.clamp(t.x + s.x * dt, -1.52, 1.52);
+    t.y = THREE.MathUtils.clamp(t.y + s.y * dt, -1.52, 1.52);
+    this.pivot.rotation.set(t.x, 0, t.y);
+    this.slide.addScaledVector(this.slideVel, dt);
+    this.slideVel.multiplyScalar(Math.exp(-8 * dt));
+    this.root.position.copy(this.anchor).add(this.slide).clampScalar(-7, 7).setY(0);
+    this.root.updateMatrixWorld(true);
+    for (const c of this.colliders) c.mesh.getWorldPosition(c.pos);
+  }
+}
+const dummies = [new Dummy(0, -2.4), new Dummy(1.6, -2.1), new Dummy(-1.7, -2.6)];
+
+// Controllers
+const models = new XRControllerModelFactory();
+const hands = [0, 1].map(i => {
+  const ctrl = renderer.xr.getController(i);
+  const grip = renderer.xr.getControllerGrip(i);
+  grip.add(models.createControllerModel(grip));
+  rig.add(ctrl, grip);
+  const hand = { ctrl, pad: null, side: '', weapon: null, prev: V(), vel: V() };
+
+  ctrl.addEventListener('connected', e => { hand.pad = e.data.gamepad; hand.side = e.data.handedness; });
+  ctrl.addEventListener('disconnected', () => { hand.pad = null; hand.side = ''; });
+
+  ctrl.addEventListener('squeezestart', () => {
+    ensureAudio();
+    let w = hand.weapon;
+    if (w) {
+      scene.attach(w.mesh);
+      w.mesh.position.copy(w.home);
+      w.mesh.rotation.set(0, 0.45, 0);
+      w.held = false;
+      hand.weapon = null;
+      return;
+    }
+    const at = ctrl.getWorldPosition(V());
+    let best = 0.35;
+    for (const c of weapons) {
+      const d = at.distanceTo(c.mesh.position);
+      if (!c.held && d < best) { best = d; w = c; }
+    }
+    if (!w) return;
+    w.held = w.fresh = true;
+    hand.weapon = w;
+    ctrl.add(w.mesh);
+    w.mesh.position.set(0, 0, 0);
+    w.mesh.rotation.set(-0.35, 0, 0);
+    pulse(hand.pad, 0.5, 60);
+  });
+
+  ctrl.addEventListener('selectstart', () => {
+    ensureAudio();
+    dummies.forEach(d => d.reset());
+    decals.splice(0).forEach(d => scene.remove(d));
+    pulse(hand.pad, 0.3, 40);
+  });
+  return hand;
+});
+
+// Movement
+let turnReady = true;
+const UP = V(0, 1, 0);
+function move(dt) {
+  for (const h of hands) {
+    const axes = h.pad?.axes;
+    if (!axes) continue;
+    const x = axes[2] ?? 0, y = axes[3] ?? 0;
+    if (h.side === 'left' && Math.hypot(x, y) > 0.18) {
+      const fwd = camera.getWorldDirection(V()).setY(0).normalize();
+      const right = V().crossVectors(fwd, UP);
+      rig.position.addScaledVector(fwd, -y * 2.2 * dt).addScaledVector(right, x * 2.2 * dt);
+    }
+    if (h.side === 'right') {
+      if (Math.abs(x) < 0.3) turnReady = true;
+      else if (turnReady && Math.abs(x) > 0.7) {
+        // Turn around your head, not the center of your play space
+        const angle = -Math.sign(x) * Math.PI / 4;
+        const head = camera.getWorldPosition(V());
+        rig.position.sub(head).applyAxisAngle(UP, angle).add(head);
+        rig.rotation.y += angle;
+        turnReady = false;
+      }
+    }
+  }
+  rig.updateMatrixWorld(true);
+  const head = camera.getWorldPosition(V());
+  for (const d of dummies) {
+    const dx = head.x - d.root.position.x, dz = head.z - d.root.position.z;
+    const dist = Math.hypot(dx, dz);
+    if (dist < 0.58 && dist > 0.001) {
+      rig.position.x += dx * (0.58 - dist) / dist;
+      rig.position.z += dz * (0.58 - dist) / dist;
+    }
+  }
+  rig.position.x = THREE.MathUtils.clamp(rig.position.x, -7.2, 7.2);
+  rig.position.z = THREE.MathUtils.clamp(rig.position.z, -7.2, 7.2);
+  rig.updateMatrixWorld(true);
+}
+
+// Collisions
+const point = V();
+function collide(dt) {
+  for (const h of hands) {
+    // Speeds are measured inside the rig, so walking and turning don't count as swings
+    h.vel.subVectors(h.ctrl.position, h.prev).divideScalar(dt).applyQuaternion(rig.quaternion);
+    h.prev.copy(h.ctrl.position);
+    const w = h.weapon;
+    if (!w) {
+      const at = h.ctrl.getWorldPosition(V());
+      for (const d of dummies) for (const c of d.colliders) {
+        if (at.distanceTo(c.pos) >= c.radius + 0.065) continue;
+        const speed = THREE.MathUtils.clamp(h.vel.length(), 0.7, 3.5);
+        if (d.hit(at, c.pos.clone().sub(at).normalize(), speed * 0.65, false, c.isHead)) {
+          tone('triangle', 160, 42, 0.2, 0.15);
+          pulse(h.pad, 0.35, 55);
+        }
+      }
+      continue;
+    }
+    w.mesh.updateWorldMatrix(true, true);
+    const tip = rig.worldToLocal(point.copy(w.samples.at(-1)).applyMatrix4(w.mesh.matrixWorld));
+    if (w.fresh) { w.prevTip.copy(tip); w.fresh = false; }
+    w.vel.subVectors(tip, w.prevTip).divideScalar(dt).applyQuaternion(rig.quaternion);
+    w.prevTip.copy(tip);
+    const speed = w.vel.length();
+    w.whoosh -= dt;
+    if (speed > 3.2 && w.whoosh <= 0) {
+      tone('sine', 140, 65, Math.min(0.12, speed * 0.02), 0.12);
+      w.whoosh = 0.35;
+    }
+    // A stab is a thrust along the blade; it needs less speed than a slash
+    const axis = V(0, 0, -1).transformDirection(w.mesh.matrixWorld);
+    const thrust = w.vel.dot(axis);
+    const stab = thrust > 0.7 && thrust > speed * 0.7;
+    if (!stab && speed < 1.2) continue; // a resting blade does no damage
+    const force = stab ? THREE.MathUtils.clamp(thrust * 1.5, 2.5, 5) : Math.min(5, speed * 0.75);
+    const dir = w.vel.clone().normalize();
+    for (const s of stab ? w.samples.slice(-2) : w.samples) {
+      point.copy(s).applyMatrix4(w.mesh.matrixWorld);
+      for (const d of dummies) for (const c of d.colliders) {
+        if (point.distanceTo(c.pos) < c.radius + 0.04 && d.hit(point, dir, force, true, c.isHead)) {
+          tone(stab ? 'square' : 'sawtooth', stab ? 180 : 260 + force * 35, 42, 0.25, 0.15);
+          pulse(h.pad, Math.min(1, 0.35 + force * 0.15), 90);
+        }
+      }
+    }
+  }
+}
+
+const clock = new THREE.Clock();
+renderer.setAnimationLoop(() => {
+  const dt = THREE.MathUtils.clamp(clock.getDelta(), 0.001, 0.05);
+  move(dt);
+  dummies.forEach(d => d.update(dt));
+  collide(dt);
+  updateBlood(dt);
+  renderer.render(scene, camera);
+});
+
+addEventListener('resize', () => {
+  if (renderer.xr.isPresenting) return;
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+</script>
+</body>
+</html>
